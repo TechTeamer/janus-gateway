@@ -3539,6 +3539,23 @@ static void janus_videoroom_subscriber_stream_remove(janus_videoroom_subscriber_
 	}
 }
 
+/* Unlink all streams of a subscriber from the publishers they're attached to,
+ * and get rid of them (same cleanup as in janus_videoroom_hangup_media_internal) */
+static void janus_videoroom_subscriber_unlink_streams(janus_videoroom_subscriber *subscriber) {
+	janus_mutex_lock(&subscriber->streams_mutex);
+	GList *temp = subscriber->streams;
+	while(temp) {
+		janus_videoroom_subscriber_stream *s = (janus_videoroom_subscriber_stream *)temp->data;
+		temp = temp->next;
+		janus_videoroom_subscriber_stream_remove(s, NULL, TRUE);
+	}
+	g_list_free(subscriber->streams);
+	subscriber->streams = NULL;
+	g_hash_table_remove_all(subscriber->streams_byid);
+	g_hash_table_remove_all(subscriber->streams_bymid);
+	janus_mutex_unlock(&subscriber->streams_mutex);
+}
+
 static json_t *janus_videoroom_subscriber_streams_summary(janus_videoroom_subscriber *subscriber, gboolean legacy, json_t *event) {
 	json_t *media = json_array();
 	GList *temp = subscriber->streams;
@@ -4096,9 +4113,9 @@ int janus_videoroom_init(janus_callbacks *callback, const char *config_path) {
 							videoroom->threads = g_list_append(videoroom->threads, helper);
 						}
 						if(error != NULL) {
-							/* Something went wrong, return an error */
+							/* Something went wrong, skip this room */
+							g_error_free(error);
 							janus_videoroom_room_destroy(videoroom);
-							janus_mutex_unlock(&rooms_mutex);
 							cl = cl->next;
 							continue;
 						}
@@ -4574,6 +4591,14 @@ void janus_videoroom_destroy_session(janus_plugin_session *handle, int *error) {
 			janus_refcount_increase(&s->ref);
 		session->participant = NULL;
 		janus_mutex_unlock(&session->mutex);
+		/* The hangup above is skipped if one was already in progress: that one
+		 * may not find the subscriber anymore (we just cleared it), or may have
+		 * cleaned up before a concurrent subscribe/update/switch linked new
+		 * streams. Now that the session is marked as destroyed those requests
+		 * won't link anything anymore, so unlink whatever may be left (this
+		 * must happen before we release the reference to the room) */
+		if(s)
+			janus_videoroom_subscriber_unlink_streams(s);
 		if(s && s->room) {
 			if(s->pvt_id > 0) {
 				janus_mutex_lock(&s->room->mutex);
@@ -4980,8 +5005,6 @@ static json_t *janus_videoroom_process_synchronous_request(janus_videoroom_sessi
 		}
 		videoroom->room_id = room_id;
 		videoroom->room_id_str = room_id_str ? g_strdup(room_id_str) : NULL;
-		if(room_id_allocated)
-			g_free(room_id_str);
 		char *description = NULL;
 		if(desc != NULL && strlen(json_string_value(desc)) > 0) {
 			description = g_strdup(json_string_value(desc));
@@ -5054,6 +5077,8 @@ static json_t *janus_videoroom_process_synchronous_request(janus_videoroom_sessi
 				/* Something went wrong, return an error */
 				janus_videoroom_room_destroy(videoroom);
 				janus_mutex_unlock(&rooms_mutex);
+				if(room_id_allocated)
+					g_free(room_id_str);
 				error_code = JANUS_VIDEOROOM_ERROR_UNKNOWN_ERROR;
 				g_snprintf(error_cause, 512, "Helper threads error");
 				goto prepare_response;
@@ -5351,15 +5376,17 @@ static json_t *janus_videoroom_process_synchronous_request(janus_videoroom_sessi
 		/* Send info back */
 		response = json_object();
 		json_object_set_new(response, "videoroom", json_string("created"));
-		json_object_set_new(response, "room", string_ids ? json_string(videoroom->room_id_str) : json_integer(videoroom->room_id));
+		json_object_set_new(response, "room", string_ids ? json_string(room_id_str) : json_integer(room_id));
 		json_object_set_new(response, "permanent", save ? json_true() : json_false());
 		/* Also notify event handlers */
 		if(notify_events && gateway->events_is_enabled()) {
 			json_t *info = json_object();
 			json_object_set_new(info, "event", json_string("created"));
-			json_object_set_new(info, "room", string_ids ? json_string(videoroom->room_id_str) : json_integer(videoroom->room_id));
+			json_object_set_new(info, "room", string_ids ? json_string(room_id_str) : json_integer(room_id));
 			gateway->notify_event(&janus_videoroom_plugin, session ? session->handle : NULL, info);
 		}
+		if(room_id_allocated)
+			g_free(room_id_str);
 		goto prepare_response;
 	} else if(!strcasecmp(request_text, "edit")) {
 		/* Edit the properties for an existing VideoRoom */
@@ -11211,8 +11238,12 @@ static void *janus_videoroom_handler(void *data) {
 					gateway->notify_event(&janus_videoroom_plugin, session->handle, info);
 				}
 			} else if(!strcasecmp(request_text, "unpublish")) {
-				/* This participant wants to unpublish */
-				if(!g_atomic_int_get(&participant->session->started)) {
+				/* This participant wants to unpublish: since a publisher counts as
+				 * such as soon as we answered (starting), and not only once the
+				 * PeerConnection is up (started), accept unpublish in both cases,
+				 * or a negotiation in progress would hold a publisher slot */
+				if(!g_atomic_int_get(&participant->session->starting) &&
+						!g_atomic_int_get(&participant->session->started)) {
 					janus_refcount_decrease(&participant->ref);
 					JANUS_LOG(LOG_ERR, "Can't unpublish, not published\n");
 					error_code = JANUS_VIDEOROOM_ERROR_NOT_PUBLISHED;
@@ -11506,6 +11537,26 @@ static void *janus_videoroom_handler(void *data) {
 				size_t i = 0;
 				janus_mutex_lock(&subscriber->room->mutex);
 				janus_mutex_lock(&subscriber->streams_mutex);
+				/* The handle may have been detached (or the session may have timed
+				 * out) since we checked at the beginning: if so, its streams have
+				 * been cleaned up already, and we must not link new ones, or they'd
+				 * be left in publishers with a dangling subscriber when it's freed */
+				if(g_atomic_int_get(&session->destroyed) || g_atomic_int_get(&subscriber->destroyed)) {
+					janus_mutex_unlock(&subscriber->streams_mutex);
+					janus_mutex_unlock(&subscriber->room->mutex);
+					JANUS_LOG(LOG_WARN, "Subscriber destroyed while handling the request, ignoring it\n");
+					error_code = JANUS_VIDEOROOM_ERROR_UNKNOWN_ERROR;
+					g_snprintf(error_cause, 512, "Invalid subscriber instance");
+					/* Unref publishers we took note of */
+					while(publishers) {
+						janus_videoroom_publisher *p = (janus_videoroom_publisher *)publishers->data;
+						janus_refcount_decrease(&p->session->ref);
+						janus_refcount_decrease(&p->ref);
+						publishers = g_list_remove(publishers, p);
+					}
+					janus_refcount_decrease(&subscriber->ref);
+					goto error;
+				}
 				if(unsubscribe) {
 					/* Remove the specified subscriptions */
 					for(i=0; i<json_array_size(unsub_feeds); i++) {
@@ -11685,6 +11736,7 @@ static void *janus_videoroom_handler(void *data) {
 								if((ps->type == JANUS_VIDEOROOM_MEDIA_AUDIO && ps->acodec == JANUS_AUDIOCODEC_NONE) ||
 										(ps->type == JANUS_VIDEOROOM_MEDIA_VIDEO && ps->vcodec == JANUS_VIDEOCODEC_NONE)) {
 									JANUS_LOG(LOG_WARN, "Skipping rejected publisher stream...\n");
+									temp = temp->next;
 									continue;
 								}
 								janus_videoroom_subscriber_stream *stream = janus_videoroom_subscriber_stream_add_or_replace(subscriber, ps, crossrefid);
@@ -12391,6 +12443,25 @@ static void *janus_videoroom_handler(void *data) {
 				gboolean update = FALSE;
 				janus_mutex_lock(&subscriber->room->mutex);
 				janus_mutex_lock(&subscriber->streams_mutex);
+				/* Don't link any stream if the handle was detached (or the session
+				 * timed out) in the meanwhile, see the same check in subscribe/update
+				 * (we leave subscriber->paused set, as the subscriber is going away) */
+				if(g_atomic_int_get(&session->destroyed) || g_atomic_int_get(&subscriber->destroyed)) {
+					janus_mutex_unlock(&subscriber->streams_mutex);
+					janus_mutex_unlock(&subscriber->room->mutex);
+					JANUS_LOG(LOG_WARN, "Subscriber destroyed while handling the request, ignoring it\n");
+					error_code = JANUS_VIDEOROOM_ERROR_UNKNOWN_ERROR;
+					g_snprintf(error_cause, 512, "Invalid subscriber instance");
+					/* Unref publishers we took note of */
+					while(publishers) {
+						janus_videoroom_publisher *p = (janus_videoroom_publisher *)publishers->data;
+						janus_refcount_decrease(&p->session->ref);
+						janus_refcount_decrease(&p->ref);
+						publishers = g_list_remove(publishers, p);
+					}
+					janus_refcount_decrease(&subscriber->ref);
+					goto error;
+				}
 				for(i=0; i<json_array_size(feeds); i++) {
 					json_t *s = json_array_get(feeds, i);
 					/* Look for the specific subscription mid to update */
@@ -12823,6 +12894,9 @@ static void *janus_videoroom_handler(void *data) {
 					janus_mutex_unlock(&videoroom->mutex);
 				}
 				if(videoroom->require_e2ee && !e2ee && !participant->e2ee) {
+					/* We won't publish after all: don't hold a publisher slot */
+					if(!sdp_update)
+						g_atomic_int_set(&participant->session->starting, 0);
 					janus_refcount_decrease(&videoroom->ref);
 					janus_refcount_decrease(&participant->ref);
 					JANUS_LOG(LOG_ERR, "Room requires end-to-end encrypted media\n");
@@ -12839,6 +12913,9 @@ static void *janus_videoroom_handler(void *data) {
 				char error_str[512];
 				janus_sdp *offer = janus_sdp_parse(msg_sdp, error_str, sizeof(error_str));
 				if(offer == NULL) {
+					/* We won't publish after all: don't hold a publisher slot */
+					if(!sdp_update)
+						g_atomic_int_set(&participant->session->starting, 0);
 					janus_refcount_decrease(&videoroom->ref);
 					janus_refcount_decrease(&participant->ref);
 					json_decref(event);
@@ -13797,7 +13874,8 @@ static int janus_videoroom_create_fd(int port, in_addr_t mcast, const janus_netw
 				} else if(iface->family == AF_INET6) {
 					if(ipv6_disabled) {
 						JANUS_LOG(LOG_ERR, "Can't bind remote publisher to IPv6 address, IPv6 is disabled\n");
-						close(fd);
+						if(fd != -1)
+							close(fd);
 						janus_mutex_unlock(&fd_mutex);
 						return -1;
 					}
